@@ -1,0 +1,6 @@
+ORG 0
+ IRP VALUE,<>
+ DB VALUE
+ ENDM
+ DB 7
+ END

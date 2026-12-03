@@ -1,0 +1,4 @@
+Macro-processor controls copied from the public CrispStrobe/ack repository
+(tests/asm51-macros), under the license in LICENSE-ACK. cases.json gives,
+per source, either the exact expected bytes (from address 0) or a
+diagnostic that must be reported, with no output file written.

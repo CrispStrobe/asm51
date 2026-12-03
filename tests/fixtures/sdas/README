@@ -1,0 +1,11 @@
+sdas8051-dialect fixtures
+=========================
+
+Copied from the public CrispStrobe/ack repository (mach/i51/tests/sdas).
+The lab-*.asm programs carry their own MIT license notice (Copyright (c)
+2022 Ashrith Sagar) in their header; features.asm is an ACK test file
+(see ../macro-cases/LICENSE-ACK).
+
+Each .ihx beside a source is the image that sdas8051 V02.00 + sdld make of
+it (`sdas8051 -plosgff t.asm; sdld -i t.ihx t.rel`), produced once as a
+black-box reference. The tests do not run sdas8051.

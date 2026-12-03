@@ -1,0 +1,150 @@
+{
+  "schemaVersion": 1,
+  "scope": "Independent exact-byte and rejected-source controls for merged PR79 macro defects; expected bytes are specified from the small source programs and the ASEM-51 parameter/operator contracts.",
+  "sources": [
+    "https://www.plit.de/asem-51/params.htm",
+    "https://www.plit.de/asem-51/operator.htm"
+  ],
+  "cases": [
+    {
+      "id": "quoted-parameter",
+      "source": "quoted-parameter.a51",
+      "expectedHex": "56414c554541"
+    },
+    {
+      "id": "explicit-quoted-substitution",
+      "source": "explicit-quoted-substitution.a51",
+      "expectedHex": "56414c5545363556414c55453635"
+    },
+    {
+      "id": "quoted-symbol-boundary",
+      "source": "quoted-symbol-boundary.a51",
+      "expectedHex": "4e204e414d45203635204e414d45"
+    },
+    {
+      "id": "one-ampersand-per-expansion",
+      "source": "one-ampersand-per-expansion.a51",
+      "expectedHex": "412642363526263635"
+    },
+    {
+      "id": "doubled-quotes",
+      "source": "doubled-quotes.a51",
+      "expectedHex": "497427732036352056414c5545"
+    },
+    {
+      "id": "literal-argument",
+      "source": "literal-argument.a51",
+      "expectedHex": "0102"
+    },
+    {
+      "id": "nested-literal-argument",
+      "source": "nested-literal-argument.a51",
+      "expectedHex": "0102"
+    },
+    {
+      "id": "quoted-brackets-and-comma",
+      "source": "quoted-brackets-and-comma.a51",
+      "expectedHex": "3c3e612c62"
+    },
+    {
+      "id": "literal-semicolon",
+      "source": "literal-semicolon.a51",
+      "expectedHex": "613b62"
+    },
+    {
+      "id": "empty-arguments",
+      "source": "empty-arguments.a51",
+      "expectedHex": "317c7c33317c7c317c7c"
+    },
+    {
+      "id": "nested-macro-ampersand",
+      "source": "nested-macro-ampersand.a51",
+      "expectedHex": "3635"
+    },
+    {
+      "id": "nested-irp-literal",
+      "source": "nested-irp-literal.a51",
+      "expectedHex": "01020304"
+    },
+    {
+      "id": "empty-irp-list",
+      "source": "empty-irp-list.a51",
+      "expectedHex": "07"
+    },
+    {
+      "id": "exitm-conditional",
+      "source": "exitm-conditional.a51",
+      "expectedHex": "0102"
+    },
+    {
+      "id": "unterminated-macro",
+      "source": "unterminated-macro.a51",
+      "reject": "missing ENDM"
+    },
+    {
+      "id": "unterminated-rept",
+      "source": "unterminated-rept.a51",
+      "reject": "missing ENDM"
+    },
+    {
+      "id": "unterminated-irp",
+      "source": "unterminated-irp.a51",
+      "reject": "missing ENDM"
+    },
+    {
+      "id": "unterminated-irpc",
+      "source": "unterminated-irpc.a51",
+      "reject": "missing ENDM"
+    },
+    {
+      "id": "unterminated-nested-block",
+      "source": "unterminated-nested-block.a51",
+      "reject": "missing ENDM"
+    },
+    {
+      "id": "unterminated-if",
+      "source": "unterminated-if.a51",
+      "reject": "missing ENDIF"
+    },
+    {
+      "id": "excess-arguments",
+      "source": "excess-arguments.a51",
+      "reject": "too many macro arguments"
+    },
+    {
+      "id": "excess-empty-argument",
+      "source": "excess-empty-argument.a51",
+      "reject": "too many macro arguments"
+    },
+    {
+      "id": "unclosed-literal",
+      "source": "unclosed-literal.a51",
+      "reject": "unterminated literal bracket"
+    },
+    {
+      "id": "unmatched-literal-end",
+      "source": "unmatched-literal-end.a51",
+      "reject": "unmatched literal bracket"
+    },
+    {
+      "id": "unclosed-quoted-argument",
+      "source": "unclosed-quoted-argument.a51",
+      "reject": "unterminated quoted macro argument"
+    },
+    {
+      "id": "loop-blocks",
+      "source": "loop-blocks.a51",
+      "expectedHex": "010102030405"
+    },
+    {
+      "id": "data-counters",
+      "source": "data-counters.a51",
+      "expectedHex": "204021"
+    },
+    {
+      "id": "local-comment",
+      "source": "local-comment.a51",
+      "expectedHex": "7f01dffe7f02dffe"
+    }
+  ]
+}

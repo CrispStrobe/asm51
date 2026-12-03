@@ -1,0 +1,4 @@
+ORG 0
+ IRPC VALUE,<12>
+ DB VALUE
+ END

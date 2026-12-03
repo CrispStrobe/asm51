@@ -1,0 +1,4 @@
+ ORG 0
+ IF 1
+ NOP
+ END

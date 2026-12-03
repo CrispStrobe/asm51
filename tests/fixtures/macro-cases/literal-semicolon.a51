@@ -1,0 +1,6 @@
+EMIT MACRO VALUE
+ DB '&VALUE'
+ ENDM
+ ORG 0
+ EMIT <a;b>
+ END

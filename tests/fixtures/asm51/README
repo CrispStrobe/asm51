@@ -1,0 +1,40 @@
+Intel ASM51 / Keil A51 fixtures
+===============================
+
+8051 teaching and experiment programs, unchanged except that blanks in
+file and directory names are underscores. Each source has the image
+ASEM-51 V1.3 (an Intel ASM51-compatible assembler) makes of it beside it
+(.hex); tests/run_tests.py requires asm51 to give exactly the same bytes
+at exactly the same addresses. ASEM-51 itself is not part of this
+repository and is not used by the tests.
+
+These fixtures were collected for, and are copied from, the public
+CrispStrobe/ack repository (mach/i51/tests/asm51).
+
+  akshitanchan/  27 programs, https://github.com/akshitanchan/8051-assembly-codes
+                 at 39a795c4c23a2348639019f72a555ba7f13a9fe6
+                 MIT License, Copyright (c) 2023 Akshit Anchan (LICENSE)
+  asterix/       39 programs, https://github.com/asterix/8051-Experiments
+                 at c2b949a602812993096ceb0743d1c870d1286c79
+                 MIT/X11 License, Copyright (C) 2007-2016 Vaibhav Desai
+                 (LICENSE). The repository's Assembler/ also holds three
+                 sample files of ASEM-51 itself, under its author's own
+                 terms; they are not included.
+
+Some programs $INCLUDE vendor MCU definition files (89C52.MCU,
+AT89X52.h) that are not included; asm51 then warns and uses its built-in
+8052 register set, which is what these programs need.
+
+The root-level macros.a51 and macroargs.a51 are focused macro fixtures,
+also accompanied by ASEM-51 V1.3 reference images. macroargs.a51 checks
+literal quoted parameter names, explicit '&' substitution, literal-bracket
+arguments with commas, and parameter concatenation.
+
+handmade/irp.a51 exercises REPT, IRP and IRPC. Its image is independently
+specified from the directives' definitions (01 01 02 03 04 05); ASEM-51
+does not provide IRP/IRPC.
+
+handmade/features.a51 exercises asm51's ASM51-dialect features (operators,
+number forms, SET, BIT/DATA/CODE, segments, USING, IF/ELSEIF, generic
+JMP/CALL, an STC include file). Every expected byte is written in the
+comment of its line and was checked by hand against the image.

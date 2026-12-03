@@ -1,0 +1,6 @@
+ORG 0
+ EMIT MACRO
+ REPT 1
+ DB 1
+ ENDM
+ END

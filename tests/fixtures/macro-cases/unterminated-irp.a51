@@ -1,0 +1,4 @@
+ORG 0
+ IRP VALUE,<1,2>
+ DB VALUE
+ END

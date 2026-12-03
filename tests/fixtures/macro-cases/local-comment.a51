@@ -1,0 +1,9 @@
+DELAY MACRO COUNT
+ LOCAL AGAIN ; distinct label on each expansion
+ MOV R7,#COUNT
+AGAIN: DJNZ R7,AGAIN
+ ENDM
+ ORG 0
+ DELAY 1
+ DELAY 2
+ END

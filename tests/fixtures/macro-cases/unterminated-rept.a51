@@ -1,0 +1,4 @@
+ORG 0
+ REPT 2
+ DB 1
+ END

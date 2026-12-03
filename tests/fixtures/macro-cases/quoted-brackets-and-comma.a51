@@ -1,0 +1,6 @@
+EMIT MACRO VALUES
+ DB VALUES
+ ENDM
+ ORG 0
+ EMIT <'<','>','a,b'>
+ END
