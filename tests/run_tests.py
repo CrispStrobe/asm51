@@ -10,6 +10,9 @@
 3. macro cases: tests/fixtures/macro-cases/cases.json, exact bytes or a
    named diagnostic with no output file.
 4. diagnostics: small negative programs that must be rejected with file:line.
+5. includes: every include/*.inc assembles in both dialects, each DATA/BIT
+   name resolves to the address it declares, and a few datasheet addresses
+   are spot-checked.
 
 usage: run_tests.py [--asm PATH] [--json FILE]
 """
@@ -203,6 +206,55 @@ def negative_tests(asm, tmp):
     return results
 
 
+# A few addresses from the STC datasheets' SFR address maps, so that a
+# wrong edit to an include is caught even though the rest of the check
+# derives its expectations from the include itself.
+INC_SPOT = {
+    "stc89.inc": {"XICON": 0xC0, "P4": 0xE8, "ISP_CONTR": 0xE7, "IPH": 0xB7, "PX3": 0xC7},
+    "stc12.inc": {"SPSTAT": 0xCD, "SPCTL": 0xCE, "SPDAT": 0xCF, "P4": 0xC0, "P5": 0xC8,
+                  "BRT": 0x9C, "SADEN": 0xB9, "PPCA": 0xBF, "CF": 0xDF},
+    "stc15.inc": {"S4CON": 0x84, "INT_CLKO": 0x8F, "P_SW2": 0xBA, "T2L": 0xD7, "WKTCL": 0xAA,
+                  "PWMCR": 0xF5, "P7": 0xF8, "SADDR": 0xA9, "CCF2": 0xDA},
+}
+
+
+def include_tests(asm, tmp):
+    import re
+    results = []
+    for inc in sorted((ROOT / "include").glob("*.inc")):
+        syms = []
+        for line in inc.read_text().splitlines():
+            m = re.match(r"\s*([A-Za-z_][A-Za-z0-9_]*)\s+(DATA|BIT)\s+([0-9A-Fa-f]+)H\b", line)
+            if m:
+                syms.append((m.group(1), m.group(2), int(m.group(3), 16)))
+        spot = INC_SPOT.get(inc.name, {})
+        declared = {n: a for n, _, a in syms}
+        bad = [f"{n}: include says {declared.get(n)}, datasheet 0x{a:02X}"
+               for n, a in spot.items() if declared.get(n) != a]
+        if not syms or bad:
+            results.append((inc.name, False, "; ".join(bad) or "no DATA/BIT definitions found"))
+            continue
+        want, pc = {}, 0
+        for n, kind, a in syms:
+            for b in ((0xE5 if kind == "DATA" else 0xA2), a):  # MOV A,dir / MOV C,bit
+                want[pc] = b
+                pc += 1
+        body = [f" {'MOV A,' if k == 'DATA' else 'MOV C,'}{n}" for n, k, _ in syms]
+        for dialect, text in (
+                ("asm51", [f"$INCLUDE ({inc.name})", " ORG 0"] + body + [" END"]),
+                ("sdas", [f'.include "{inc.name}"', " .area CSEG (ABS,CODE)", " .org 0"]
+                 + [ln.replace("MOV A,", "mov a,").replace("MOV C,", "mov c,") for ln in body])):
+            src = Path(tmp) / f"inc_{dialect}.asm"
+            src.write_text("\n".join(text) + "\n")
+            rc, err, img = assemble(asm, src, tmp, ["-x", dialect, "-I", str(ROOT / "include")])
+            if rc != 0 or img != want:
+                results.append((f"{inc.name} ({dialect})", False,
+                                err.strip() or "image differs from the declared addresses"))
+            else:
+                results.append((f"{inc.name} ({dialect})", True, ""))
+    return results
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--asm", default=str(ROOT / "asm51"))
@@ -237,7 +289,8 @@ def main():
                     print(f"  FAIL {src.relative_to(ROOT)}: {' | '.join(msg)}")
                 elif a.v:
                     print(f"  ok   {src.relative_to(ROOT)}")
-        for title, rs in (("macro cases", macro_tests(a.asm, tmp)), ("diagnostics", negative_tests(a.asm, tmp))):
+        for title, rs in (("macro cases", macro_tests(a.asm, tmp)), ("diagnostics", negative_tests(a.asm, tmp)),
+                          ("includes", include_tests(a.asm, tmp))):
             good = sum(1 for r in rs if r[1])
             print(f"{title}: {good}/{len(rs)}")
             report[title.replace(' ', '_')] = {"passed": good, "total": len(rs)}

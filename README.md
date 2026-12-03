@@ -100,9 +100,10 @@ defined, `SJMP` if in reach, else `AJMP`/`ACALL` if in the same 2K page, else
 
 **STC include files.** `include/stc89.inc`, `include/stc12.inc` and
 `include/stc15.inc` add the extra special function registers of the STC89,
-STC12C5A and STC15 families on top of the built-in 8052 set. They were
-written from the register summaries in the public STC datasheets; check them
-against the datasheet of your exact part. Use them with
+STC12C5A and STC15 families on top of the built-in 8052 set. They are
+checked against the SFR address maps of the public STC datasheets (each file
+names the datasheet and section in its header); the test suite assembles
+each one in both dialects. Not every part of a family has every register. Use them with
 `$INCLUDE (stc12.inc)` or `.include "stc12.inc"` and `-I include`.
 
 ## Output
