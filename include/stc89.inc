@@ -1,7 +1,11 @@
 ; STC89C5x/STC89LE5x additional special function registers for asm51.
-; Written from the register summary in the public STC89 series datasheet;
-; the standard 8051/8052 registers are built into asm51. Check against the
-; datasheet of your exact part. Usable from both the ASM51 and sdas dialects.
+; Verified against: STC MCU "STC89Cxx series / STC89LExx series MCU Data
+; Sheet" (English, stcmicro.com STC89C51RC-en.pdf, PDF dated 2016-09-27),
+; section 5.1 "Special Function Registers" (address map and bit table).
+; The standard 8051/8052 registers (incl. T2CON/RCAP2x/TL2/TH2) are built
+; into asm51. Usable from both the ASM51 and sdas dialects.
+; (The map in 5.1 misprints WDT_CONTR as "WDT_CONR"; the bit table and the
+; example code use WDT_CONTR.)
 ; SPDX-License-Identifier: MIT
 AUXR      DATA 08EH   ; auxiliary register
 AUXR1     DATA 0A2H   ; data pointer select
