@@ -3,24 +3,29 @@
 A small, free (MIT), clean-room assembler for the Intel 8051 / MCS-51 family,
 including STC parts. It assembles typical Intel ASM51 / Keil A51 programs and
 a practical subset of the sdas8051 (ASxxxx) syntax straight to an absolute
-image. It needs no linker and no other toolchain: one C99 file with no
-dependencies.
+image, or, with `-c`, to relocatable objects that its linker `ld51` combines
+with other modules and `ar51` libraries. Plain C99 with no dependencies.
 
 It is meant as a redistributable stand-in for ASEM-51 and sdas8051 when
 assembling ordinary 8051 programs: teaching labs, firmware written in one
 source file (plus include files), and reference images for tests.
 
 ```
-make                 # builds ./asm51 with any C99 compiler
+make                 # builds ./asm51, ./ld51 and ./ar51 with any C99 compiler
 make test            # runs the test suite (needs python3)
 ./asm51 prog.a51     # writes prog.hex
+
+./asm51 -c main.a51  # writes main.o51
+./asm51 -c util.a51
+./ld51 --code-loc 100H -m prog.map -o prog.hex main.o51 util.o51
 ```
 
 ## Usage
 
 ```
 asm51 [options] source
-  -o FILE     Intel HEX output (default: source with .hex)
+  -c          make a relocatable object for ld51 (default: source with .o51)
+  -o FILE     Intel HEX output (default: source with .hex), or the object with -c
   -b FILE     also write a raw binary image
   -l FILE     write a listing (address, bytes, line, source, symbol table)
   -s FILE     write the symbol table
@@ -42,11 +47,68 @@ Diagnostics are `file:line: error: message`; for lines that come from a
 macro, the expansion site is appended. On any error no output file is
 written and the exit status is 1. Errors are also shown in the listing.
 
+## Multi-file projects: asm51 -c, ld51, ar51
+
+Without `-c`, asm51 makes an absolute image exactly as before. With `-c` it
+writes a relocatable object (format: [docs/object-format.md](docs/object-format.md))
+and accepts the modular directives:
+
+- ASM51 / A51: `NAME`, `PUBLIC a, b`, `EXTRN CODE (a), DATA (b), BIT (c),
+  XDATA (d), IDATA (e), NUMBER (f)`, `name SEGMENT CODE|XDATA|DATA|IDATA|BIT
+  [PAGE|INPAGE|INBLOCK|BITADDRESSABLE|UNIT]`, `RSEG name`, `USING n` (the
+  bank is reserved at link time). The segment name is also a symbol for the
+  segment's start (`MOV SP,#?STACK-1`). `CSEG AT`, `DSEG AT`, ... stay
+  absolute and can be mixed with relocatable segments (reset vectors).
+- sdas: `.module`, `.globl` (exports a name defined in the module, imports
+  it otherwise), `name::` global labels, `.area NAME (CODE|DATA|IDATA|XDATA|BIT)`
+  relocatable areas (space taken from the option, else from the usual names
+  `DSEG`, `XSEG`, `BSEG`, `ISEG`, ...), `(ABS)` areas, `(PAG)`.
+
+Relocatable and external values can be used as `sym`, `sym+const`,
+`LOW`/`HIGH` (`<`/`>`) of those, in any 8-bit, 16-bit or `addr11` operand
+and in `DB`/`DW`. Relative branches must stay within their segment; generic
+`JMP`/`CALL` to another segment or module becomes `LJMP`/`LCALL`.
+
+```
+ld51 [options] object|library ...
+  -o FILE          Intel HEX output (default: first object with .hex)
+  -b FILE          also write a raw binary image (-f fill byte, -B start)
+  -m FILE          link map: modules, segments with addresses, symbols
+  -s FILE          symbol table (same format as asm51 -s)
+  -n               do not write the HEX file
+  --code-loc ADDR  first address for relocatable CODE (default 0)
+  --code-size N    size of the CODE range (default up to 64K)
+  --xdata-loc ADDR / --xdata-size N
+  --data-loc ADDR  DATA (default 0, below 80h; banks in use are skipped)
+  --idata-loc ADDR / --idata-size N   (up to FFh)
+  --bit-loc ADDR   first bit address for BIT segments (default 0)
+  --seg NAME=ADDR  place segment NAME at ADDR
+
+ar51 r LIB OBJ...   add or replace members      ar51 t[v] LIB  list
+ar51 d LIB NAME...  delete members              ar51 x LIB     extract
+```
+
+Numbers accept `0x10`, `16` and `10H`. ld51 places absolute segments and
+register banks first, then `--seg` segments, then the rest of each space
+first-fit from its start address; same-named segments of different modules
+are concatenated in link order. It reports undefined and duplicate symbols,
+segments that do not fit, overlapping code, `AJMP`/`ACALL` targets outside
+the 2K page and 8/16-bit values out of range, and writes nothing on error.
+Libraries contribute only the members that are needed. The linker defines
+`s_NAME`/`l_NAME` (start/length of segment NAME) when they are referenced, as
+sdld does for sdas start-up code. Full rules: [docs/object-format.md](docs/object-format.md).
+
+Example programs, each with a single-file absolute equivalent that the test
+suite compares against: `tests/fixtures/link/a51-modules` (ASM51, all five
+segment types, `PAGE`, `USING`, library) and `tests/fixtures/link/sdas-areas`
+(crt0 + C-style modules sharing `CSEG`/`DSEG` areas).
+
 ### WebAssembly
 
-`make wasm` builds `asm51.js` + `asm51.wasm` with Emscripten (`emcc`). The
-build uses `NODERAWFS`, so under Node.js it reads and writes real files:
-`node asm51.js prog.a51`. CI builds it and checks the output of one fixture.
+`make wasm` builds `asm51.js`, `ld51.js` and `ar51.js` (+ `.wasm`) with
+Emscripten (`emcc`). The build uses `NODERAWFS`, so under Node.js they read
+and write real files: `node asm51.js prog.a51`. CI builds them, checks the
+output of one fixture and links a multi-module program under Node.
 
 ## Dialect coverage
 
@@ -131,6 +193,9 @@ When two `ORG` areas overlap, the later bytes win and a warning is given.
 | sdas8051 programs with sdas8051 V02.00 + sdld reference images | 7/7 byte-identical |
 | macro-processor controls (exact bytes or named diagnostic) | 28/28 |
 | diagnostics (range, page, undefined, duplicate, bad operands, ...) | 10/10 |
+| object round trip: every fixture above assembled with `-c` and linked by ld51 equals its reference image | 77/77 |
+| multi-module programs (ASM51 and sdas) linked from objects, and from objects + an ar51 library with an unused member, equal their single-file absolute assembly | 4/4 |
+| link diagnostics (undefined, duplicate, 2K page, 8-bit range, DATA overflow, overlap, cross-segment relative jump, complex expression, ...) | 12/12 |
 
 Byte-identical means the same bytes at the same addresses and no others.
 The reference images were made once with the original tools and are stored
@@ -139,12 +204,15 @@ in CI. See the README in each fixture directory for provenance and licenses.
 
 ## Limits
 
-- Absolute assembly only. There is no object-file format and no linker:
-  `EXTRN`, `RSEG`, `SEGMENT` are rejected. Relocatable sdas `.area`s are
-  laid out one after another from address 0 (code and data spaces
-  separately) in order of first appearance, which matches a plain
-  `sdld -i` link of one module with code at 0 but not arbitrary link maps.
-- One source file per run (plus include files).
+- Without `-c`, `EXTRN`, `RSEG`, `SEGMENT` are rejected, and relocatable
+  sdas `.area`s are laid out one after another from address 0 (code and
+  data spaces separately) in order of first appearance, which matches a
+  plain `sdld -i` link of one module with code at 0.
+- The object format is asm51's own; ld51 does not read OMF-51 or ASxxxx
+  `.rel` files. No overlaying of DATA segments (`OVERLAYABLE` is accepted
+  and treated as `UNIT`), no banked code, no PC-relative relocations, no
+  `byte.bit` on a relocatable byte.
+- One source file per assembler run (plus include files).
 - No sdas macro directives (`.macro`, `.rept`, ...), no `.define`, no
   `.radix`; `JMP`/`CALL` generic forms are accepted in the sdas dialect too.
 - `EQU` cannot alias registers (`R0`..`R7`, `A`).

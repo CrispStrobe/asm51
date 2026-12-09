@@ -1,6 +1,7 @@
 /*
- * asm51 - a small, clean-room two-pass absolute assembler for the Intel 8051
- * family (Intel ASM51 / Keil A51 dialect and an sdas8051-style subset).
+ * asm51 - a small, clean-room two-pass assembler for the Intel 8051 family
+ * (Intel ASM51 / Keil A51 dialect and an sdas8051-style subset). It writes
+ * absolute images, or relocatable objects for ld51 with -c.
  *
  * Written from public instruction-set documentation only.
  * SPDX-License-Identifier: MIT
@@ -12,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define ASM51_VERSION "0.1.0"
+#define ASM51_VERSION "0.2.0"
 #define MAXLINE 2048
 #define MAXARGS 64
 #define MAXDEPTH 64
@@ -168,7 +169,25 @@ typedef struct Sym {
 	int pass_def; /* pass in which it was last defined */
 	int line;
 	const char *file;
+	int rb; /* relocation base: 0 absolute, 1..NAREA area+1, RB_EXT+i external i */
 } Sym;
+
+/* relocatable object mode (-c) */
+static int objmode;
+#define RB_EXT 1000
+static int g_def_rb; /* relocation base given to the next define() */
+static int g_rb, g_mod, g_relbad; /* tag of the last evaluated (sub)expression */
+enum { MOD_NONE, MOD_LO, MOD_HI };
+
+/* PUBLIC / EXTRN / .globl declarations (persist across passes) */
+typedef struct Glob {
+	char *name;
+	int is_pub, is_ext, is_globl, kind;
+	const char *file;
+	int line;
+} Glob;
+static Glob *globs;
+static int nglobs, cglobs;
 
 #define HSIZE 2048
 static Sym *symtab[HSIZE];
@@ -258,6 +277,37 @@ static void define(const char *name, long val, int kind)
 	s->pass_def = pass;
 	s->file = cur_file;
 	s->line = cur_line;
+	s->rb = g_def_rb;
+	g_def_rb = 0;
+}
+
+static Glob *glob_find(const char *name)
+{
+	int i;
+	for (i = 0; i < nglobs; i++)
+		if (case_fold() ? ieq(globs[i].name, name) : !strcmp(globs[i].name, name))
+			return &globs[i];
+	return NULL;
+}
+
+static Glob *glob_add(const char *name)
+{
+	Glob *g = glob_find(name);
+	if (g)
+		return g;
+	if (nglobs == cglobs) {
+		cglobs = cglobs ? cglobs * 2 : 32;
+		globs = realloc(globs, sizeof *globs * cglobs);
+		if (!globs)
+			fatal("out of memory");
+	}
+	g = &globs[nglobs++];
+	memset(g, 0, sizeof *g);
+	g->name = xstrdup(name);
+	g->file = cur_file;
+	g->line = cur_line;
+	g->kind = S_NUM;
+	return g;
 }
 
 /* lookup result flags */
@@ -268,10 +318,20 @@ static long lookup(const char *name)
 	char kb[160];
 	const char *key = symkey(name, kb, sizeof kb);
 	Sym *s = find(symtab, key, case_fold());
+	g_rb = 0;
+	g_mod = MOD_NONE;
 	if (s && s->pass_def > 0) {
 		if (s->pass_def != pass)
 			g_fwd = 1;
+		g_rb = s->rb;
 		return s->val;
+	}
+	if (objmode) {
+		Glob *gl = glob_find(name);
+		if (gl && (gl->is_ext || gl->is_globl)) {
+			g_rb = RB_EXT + (int)(gl - globs);
+			return 0;
+		}
 	}
 	if (predef_on && (s = find(predef, name, 1)))
 		return s->val;
@@ -289,7 +349,12 @@ typedef struct Area {
 	char name[64];
 	int abs, space;
 	long pc, hi, base;
+	int align; /* object mode: AL_* placement constraint */
+	int decl;  /* named by an .area directive */
+	unsigned char *buf, *bused; /* object mode: contents by offset */
 } Area;
+enum { AL_UNIT, AL_PAGE, AL_INPAGE, AL_INBLOCK, AL_BITADDR };
+static const char *alname[] = { "UNIT", "PAGE", "INPAGE", "INBLOCK", "BITADDRESSABLE" };
 static Area areas[64];
 static int nareas, cur_area;
 static long line_pc;
@@ -312,6 +377,41 @@ static int area_find(const char *name, int create, int abs, int space)
 }
 
 static long loc(void) { return areas[cur_area].base + areas[cur_area].pc; }
+static int area_rb(int i) { return objmode && !areas[i].abs ? i + 1 : 0; }
+
+/* object mode: relocations and reserved absolute ranges of the final pass */
+enum { R_ABS8, R_LO, R_HI, R_ABS16, R_A11 };
+static const char *rname[] = { "ABS8", "LO", "HI", "ABS16", "A11" };
+typedef struct Reloc {
+	int area, type, rb;
+	long off, addend;
+} Reloc;
+static Reloc *relocs;
+static int nrelocs, crelocs;
+typedef struct Res {
+	int area;
+	long lo, n;
+} Res;
+static Res *resv;
+static int nresv, cresv;
+
+static void add_reloc(int type, int rb, long addend)
+{
+	if (!final_pass || !objmode)
+		return;
+	if (nrelocs == crelocs) {
+		crelocs = crelocs ? crelocs * 2 : 64;
+		relocs = realloc(relocs, sizeof *relocs * crelocs);
+		if (!relocs)
+			fatal("out of memory");
+	}
+	relocs[nrelocs].area = cur_area;
+	relocs[nrelocs].type = type;
+	relocs[nrelocs].rb = rb;
+	relocs[nrelocs].off = areas[cur_area].pc;
+	relocs[nrelocs].addend = addend;
+	nrelocs++;
+}
 
 /* -------------------------------------------------------------- image */
 
@@ -325,6 +425,22 @@ static long laddr;
 static void advance(long n)
 {
 	Area *a = &areas[cur_area];
+	if (objmode && final_pass && a->abs && n > 0) {
+		if (nresv && resv[nresv - 1].area == cur_area && resv[nresv - 1].lo + resv[nresv - 1].n == a->pc)
+			resv[nresv - 1].n += n;
+		else {
+			if (nresv == cresv) {
+				cresv = cresv ? cresv * 2 : 64;
+				resv = realloc(resv, sizeof *resv * cresv);
+				if (!resv)
+					fatal("out of memory");
+			}
+			resv[nresv].area = cur_area;
+			resv[nresv].lo = a->pc;
+			resv[nresv].n = n;
+			nresv++;
+		}
+	}
 	a->pc += n;
 	if (a->pc > a->hi)
 		a->hi = a->pc;
@@ -338,7 +454,22 @@ static void emit(long b)
 		error("code or data bytes are not allowed in a %s segment", a->name);
 	if (addr > 0xFFFF)
 		error("code address 0x%lX is beyond 64K", addr);
-	if (final_pass) {
+	if (final_pass && objmode) {
+		long o = a->pc;
+		if (!a->buf) {
+			a->buf = xmalloc(65536);
+			a->bused = xmalloc(65536);
+			memset(a->bused, 0, 65536);
+		}
+		if (o > 0xFFFF)
+			error("segment %s is larger than 64K", a->name);
+		if (a->bused[o])
+			warn("code at offset 0x%04lX of %s overwrites earlier code", o, a->name);
+		a->buf[o] = (unsigned char)b;
+		a->bused[o] = 1;
+		if (nlbytes < (int)sizeof lbytes)
+			lbytes[nlbytes++] = (unsigned char)b;
+	} else if (final_pass) {
 		if (used[addr])
 			warn("code at 0x%04lX overwrites earlier code", addr);
 		img[addr] = (unsigned char)b;
@@ -443,11 +574,13 @@ static long primary(void)
 {
 	long v = 0;
 	const char *p;
+	int rb = 0, md = MOD_NONE;
 	ep = skipws(ep);
 	p = ep;
 	if (*p == '(') {
 		ep++;
 		v = expr0();
+		rb = g_rb, md = g_mod;
 		ep = skipws(ep);
 		if (*ep != ')')
 			error("missing ')'");
@@ -496,6 +629,7 @@ static long primary(void)
 			nm[l] = 0;
 			ep = p + 1;
 			v = lookup(nm);
+			rb = g_rb;
 		} else {
 			if (!parse_number(s, (size_t)(p - s), &v))
 				error("bad number '%.*s'", (int)(p - s), s);
@@ -504,9 +638,11 @@ static long primary(void)
 	} else if (*p == '$' && !is_idc((unsigned char)p[1])) {
 		ep++;
 		v = line_pc;
+		rb = area_rb(cur_area);
 	} else if (*p == '.' && !is_idc((unsigned char)p[1]) && p[1] != '.') {
 		ep++;
 		v = line_pc;
+		rb = area_rb(cur_area);
 	} else if (is_id1((unsigned char)*p)) {
 		char nm[128];
 		size_t l;
@@ -519,6 +655,7 @@ static long primary(void)
 		nm[l] = 0;
 		ep = p;
 		v = lookup(nm);
+		rb = g_rb;
 	} else if (!*p) {
 		error("missing operand");
 	} else {
@@ -532,24 +669,71 @@ static long primary(void)
 		ep++;
 		g_undef = 0;
 		bit = primary();
+		if (rb || md || g_rb || g_mod)
+			g_relbad = 1;
 		if (!g_undef && !u)
 			v = bitaddr(v, bit);
 		g_undef |= u;
 	}
+	g_rb = rb;
+	g_mod = md;
 	return v;
+}
+
+/* combine relocation tags of a binary operation (op '+', '-' or other) */
+static void tag2(int lrb, int lmod, int op)
+{
+	int rrb = g_rb, rmod = g_mod;
+	if (lmod || rmod) {
+		if (lrb || rrb || op != '+')
+			g_relbad = 1; /* only a constant may be added to LOW/HIGH of a constant */
+		g_rb = 0, g_mod = MOD_NONE;
+		return;
+	}
+	g_mod = MOD_NONE;
+	if (op == '+') {
+		if (lrb && rrb)
+			g_relbad = 1;
+		g_rb = lrb ? lrb : rrb;
+	} else if (op == '-') {
+		if (rrb && !(rrb == lrb && rrb < RB_EXT))
+			g_relbad = 1;
+		g_rb = rrb ? 0 : lrb;
+	} else {
+		if (lrb || rrb)
+			g_relbad = 1;
+		g_rb = 0;
+	}
+}
+
+static long unary(void);
+
+/* LOW / HIGH: a relocatable operand keeps its full value as the addend */
+static long lohi(int md)
+{
+	long v = unary();
+	if (g_mod)
+		g_relbad = 1;
+	if (g_rb) {
+		g_mod = md;
+		return v;
+	}
+	g_mod = MOD_NONE;
+	return md == MOD_LO ? v & 0xFF : (v >> 8) & 0xFF;
 }
 
 static long unary(void)
 {
 	const char *p = skipws(ep);
-	if (*p == '-') { ep = p + 1; return -unary(); }
+	long v;
+	if (*p == '-') { ep = p + 1; v = -unary(); if (g_rb || g_mod) g_relbad = 1; return v; }
 	if (*p == '+') { ep = p + 1; return unary(); }
-	if (*p == '~') { ep = p + 1; return ~unary(); }
-	if (*p == '<' && p[1] != '<' && p[1] != '>' && p[1] != '=') { ep = p + 1; return unary() & 0xFF; }
-	if (*p == '>' && p[1] != '>' && p[1] != '=') { ep = p + 1; return (unary() >> 8) & 0xFF; }
+	if (*p == '~') { ep = p + 1; v = ~unary(); if (g_rb || g_mod) g_relbad = 1; return v; }
+	if (*p == '<' && p[1] != '<' && p[1] != '>' && p[1] != '=') { ep = p + 1; return lohi(MOD_LO); }
+	if (*p == '>' && p[1] != '>' && p[1] != '=') { ep = p + 1; return lohi(MOD_HI); }
 	ep = p;
-	if (try_word("HIGH")) return (unary() >> 8) & 0xFF;
-	if (try_word("LOW")) return unary() & 0xFF;
+	if (try_word("HIGH")) return lohi(MOD_HI);
+	if (try_word("LOW")) return lohi(MOD_LO);
 	return primary();
 }
 
@@ -559,23 +743,25 @@ static long mul(void)
 	for (;;) {
 		const char *p = skipws(ep);
 		long r;
-		if (*p == '*') { ep = p + 1; v *= unary(); }
+		int lrb = g_rb, lmod = g_mod;
+		if (*p == '*') { ep = p + 1; v *= unary(); tag2(lrb, lmod, '*'); }
 		else if (*p == '/' || *p == '%' || (ep = p, try_word("MOD"))) {
 			int isdiv = *p == '/';
 			if (*p == '/' || *p == '%')
 				ep = p + 1;
 			r = unary();
+			tag2(lrb, lmod, '/');
 			if (r == 0) {
 				if (final_pass && !g_undef)
 					error("division by zero");
 				v = 0;
 			} else
 				v = isdiv ? v / r : v % r;
-		} else if (p[0] == '<' && p[1] == '<') { ep = p + 2; v <<= unary(); }
-		else if (p[0] == '>' && p[1] == '>') { ep = p + 2; v >>= unary(); }
-		else if ((ep = p, try_word("SHL"))) v <<= unary();
-		else if ((ep = p, try_word("SHR"))) v = (long)((unsigned long)(v & 0xFFFFFFFFL) >> unary());
-		else { ep = p; return v; }
+		} else if (p[0] == '<' && p[1] == '<') { ep = p + 2; v <<= unary(); tag2(lrb, lmod, 's'); }
+		else if (p[0] == '>' && p[1] == '>') { ep = p + 2; v >>= unary(); tag2(lrb, lmod, 's'); }
+		else if ((ep = p, try_word("SHL"))) { v <<= unary(); tag2(lrb, lmod, 's'); }
+		else if ((ep = p, try_word("SHR"))) { v = (long)((unsigned long)(v & 0xFFFFFFFFL) >> unary()); tag2(lrb, lmod, 's'); }
+		else { ep = p; g_rb = lrb, g_mod = lmod; return v; }
 	}
 }
 
@@ -584,9 +770,10 @@ static long add_(void)
 	long v = mul();
 	for (;;) {
 		const char *p = skipws(ep);
-		if (*p == '+') { ep = p + 1; v += mul(); }
-		else if (*p == '-') { ep = p + 1; v -= mul(); }
-		else { ep = p; return v; }
+		int lrb = g_rb, lmod = g_mod;
+		if (*p == '+') { ep = p + 1; v += mul(); tag2(lrb, lmod, '+'); }
+		else if (*p == '-') { ep = p + 1; v -= mul(); tag2(lrb, lmod, '-'); }
+		else { ep = p; g_rb = lrb, g_mod = lmod; return v; }
 	}
 }
 
@@ -597,27 +784,32 @@ static long cmp(void)
 	for (;;) {
 		const char *p = skipws(ep);
 		long r;
+		int lrb = g_rb, lmod = g_mod;
 		ep = p;
 		if (try_word("EQ") || (p[0] == '=' && p[1] == '=' && (ep = p + 2)) || (p[0] == '=' && (ep = p + 1)))
-			r = add_(), v = TRUTH((v & 0xFFFF) == (r & 0xFFFF));
+			r = add_(), tag2(lrb, lmod, 'c'), v = TRUTH((v & 0xFFFF) == (r & 0xFFFF));
 		else if (try_word("NE") || (p[0] == '<' && p[1] == '>' && (ep = p + 2)) || (p[0] == '!' && p[1] == '=' && (ep = p + 2)))
-			r = add_(), v = TRUTH((v & 0xFFFF) != (r & 0xFFFF));
+			r = add_(), tag2(lrb, lmod, 'c'), v = TRUTH((v & 0xFFFF) != (r & 0xFFFF));
 		else if (try_word("LE") || (p[0] == '<' && p[1] == '=' && (ep = p + 2)))
-			r = add_(), v = TRUTH((v & 0xFFFF) <= (r & 0xFFFF));
+			r = add_(), tag2(lrb, lmod, 'c'), v = TRUTH((v & 0xFFFF) <= (r & 0xFFFF));
 		else if (try_word("GE") || (p[0] == '>' && p[1] == '=' && (ep = p + 2)))
-			r = add_(), v = TRUTH((v & 0xFFFF) >= (r & 0xFFFF));
+			r = add_(), tag2(lrb, lmod, 'c'), v = TRUTH((v & 0xFFFF) >= (r & 0xFFFF));
 		else if (try_word("LT") || (p[0] == '<' && p[1] != '<' && (ep = p + 1)))
-			r = add_(), v = TRUTH((v & 0xFFFF) < (r & 0xFFFF));
+			r = add_(), tag2(lrb, lmod, 'c'), v = TRUTH((v & 0xFFFF) < (r & 0xFFFF));
 		else if (try_word("GT") || (p[0] == '>' && p[1] != '>' && (ep = p + 1)))
-			r = add_(), v = TRUTH((v & 0xFFFF) > (r & 0xFFFF));
-		else { ep = p; return v; }
+			r = add_(), tag2(lrb, lmod, 'c'), v = TRUTH((v & 0xFFFF) > (r & 0xFFFF));
+		else { ep = p; g_rb = lrb, g_mod = lmod; return v; }
 	}
 }
 
 static long not_(void)
 {
-	if (try_word("NOT"))
-		return ~not_() & 0xFFFF;
+	if (try_word("NOT")) {
+		long v = ~not_() & 0xFFFF;
+		if (g_rb || g_mod)
+			g_relbad = 1;
+		return v;
+	}
 	return cmp();
 }
 
@@ -626,9 +818,10 @@ static long and_(void)
 	long v = not_();
 	for (;;) {
 		const char *p = skipws(ep);
-		if (*p == '&' && p[1] != '&') { ep = p + 1; v &= not_(); }
-		else if ((ep = p, try_word("AND"))) v &= not_();
-		else { ep = p; return v; }
+		int lrb = g_rb, lmod = g_mod;
+		if (*p == '&' && p[1] != '&') { ep = p + 1; v &= not_(); tag2(lrb, lmod, '&'); }
+		else if ((ep = p, try_word("AND"))) { v &= not_(); tag2(lrb, lmod, '&'); }
+		else { ep = p; g_rb = lrb, g_mod = lmod; return v; }
 	}
 }
 
@@ -637,11 +830,12 @@ static long expr0(void)
 	long v = and_();
 	for (;;) {
 		const char *p = skipws(ep);
-		if (*p == '|') { ep = p + 1; v |= and_(); }
-		else if (*p == '^') { ep = p + 1; v ^= and_(); }
-		else if ((ep = p, try_word("OR"))) v |= and_();
-		else if ((ep = p, try_word("XOR"))) v ^= and_();
-		else { ep = p; return v; }
+		int lrb = g_rb, lmod = g_mod;
+		if (*p == '|') { ep = p + 1; v |= and_(); tag2(lrb, lmod, '|'); }
+		else if (*p == '^') { ep = p + 1; v ^= and_(); tag2(lrb, lmod, '|'); }
+		else if ((ep = p, try_word("OR"))) { v |= and_(); tag2(lrb, lmod, '|'); }
+		else if ((ep = p, try_word("XOR"))) { v ^= and_(); tag2(lrb, lmod, '|'); }
+		else { ep = p; g_rb = lrb, g_mod = lmod; return v; }
 	}
 }
 
@@ -650,6 +844,7 @@ static long eval(const char *s, int *undef, int *fwd)
 {
 	long v;
 	g_undef = g_fwd = 0;
+	g_rb = g_mod = g_relbad = 0;
 	ep = s;
 	if (!*skipws(s))
 		error("missing expression");
@@ -657,6 +852,8 @@ static long eval(const char *s, int *undef, int *fwd)
 	ep = skipws(ep);
 	if (*ep)
 		error("unexpected '%s' after expression", ep);
+	if (g_relbad && objmode && final_pass)
+		error("expression is too complex for a relocatable or external value");
 	if (undef) *undef = g_undef;
 	if (fwd) *fwd = g_fwd;
 	return v;
@@ -1268,6 +1465,7 @@ typedef struct Opnd {
 	long v;
 	int reg;
 	int undef, fwd;
+	int rb, mod; /* object mode: relocation base and LOW/HIGH */
 } Opnd;
 
 typedef struct Ins {
@@ -1359,10 +1557,27 @@ static void parse_operand(const char *s, Opnd *o)
 	}
 	if (u[0] == '@')
 		error("bad indirect operand '%s'", s);
-	if (s[0] == '#') { o->t = O_IMM; o->v = eval(s + 1, &o->undef, &o->fwd); return; }
-	if (s[0] == '/') { o->t = O_NBIT; o->v = eval(s + 1, &o->undef, &o->fwd); return; }
-	o->t = O_EXPR;
-	o->v = eval(s, &o->undef, &o->fwd);
+	if (s[0] == '#') { o->t = O_IMM; o->v = eval(s + 1, &o->undef, &o->fwd); }
+	else if (s[0] == '/') { o->t = O_NBIT; o->v = eval(s + 1, &o->undef, &o->fwd); }
+	else { o->t = O_EXPR; o->v = eval(s, &o->undef, &o->fwd); }
+	o->rb = g_rb;
+	o->mod = g_mod;
+}
+
+/* object mode: an 8-bit field holding a relocatable value */
+static void emit_rel8(const Opnd *o)
+{
+	add_reloc(o->mod == MOD_LO ? R_LO : o->mod == MOD_HI ? R_HI : R_ABS8, o->rb, o->v);
+	emit(0);
+}
+
+static void emit_rel16(const Opnd *o)
+{
+	if (o->mod)
+		error("LOW/HIGH of a relocatable value cannot fill a 16-bit field");
+	add_reloc(R_ABS16, o->rb, o->v);
+	emit(0);
+	emit(0);
 }
 
 static int kmatch(int k, const Opnd *o)
@@ -1396,7 +1611,7 @@ static int ksize(int k)
 static long chk8(const Opnd *o, const char *what)
 {
 	long v = o->v;
-	if (final_pass && !o->undef && !((v >= -256 && v <= 255) || (v >= 0xFF00 && v <= 0xFFFF)))
+	if (final_pass && !o->undef && !o->rb && !((v >= -256 && v <= 255) || (v >= 0xFF00 && v <= 0xFFFF)))
 		error("%s value 0x%lX out of range", what, v);
 	return v & 0xFF;
 }
@@ -1404,7 +1619,7 @@ static long chk8(const Opnd *o, const char *what)
 static long chkaddr(const Opnd *o, const char *what)
 {
 	long v = o->v;
-	if (final_pass && !o->undef && (v < 0 || v > 255))
+	if (final_pass && !o->undef && !o->rb && (v < 0 || v > 255))
 		error("%s address 0x%lX out of range", what, v);
 	return v & 0xFF;
 }
@@ -1421,6 +1636,14 @@ static void encode(const Ins *in, Opnd *ops, int nops)
 	for (i = 0; i < 3; i++)
 		if (in->k[i] == K_RN || in->k[i] == K_ATRI)
 			opc += ops[i].reg;
+	if (in->k[0] == K_A11 && objmode && (ops[0].rb || area_rb(cur_area))) {
+		if (ops[0].mod)
+			error("LOW/HIGH is not a valid %s target", in->mn);
+		add_reloc(R_A11, ops[0].rb, ops[0].v);
+		emit(opc);
+		emit(0);
+		return;
+	}
 	if (in->k[0] == K_A11) {
 		long t = ops[0].v;
 		if (final_pass && !ops[0].undef && (t & 0xF800) != (end & 0xF800))
@@ -1432,12 +1655,25 @@ static void encode(const Ins *in, Opnd *ops, int nops)
 	emit(opc);
 	if (in->opc == 0x85) { /* MOV dir,dir: source first */
 		long d = chkaddr(&ops[0], "direct"), s = chkaddr(&ops[1], "direct");
-		emit(s);
-		emit(d);
+		if (ops[1].rb)
+			emit_rel8(&ops[1]);
+		else
+			emit(s);
+		if (ops[0].rb)
+			emit_rel8(&ops[0]);
+		else
+			emit(d);
 		return;
 	}
 	for (i = 0; i < 3; i++) {
 		Opnd *o = &ops[i];
+		if (o->rb && in->k[i] != K_REL) {
+			if (ksize(in->k[i]) == 2)
+				emit_rel16(o);
+			else if (ksize(in->k[i]) == 1)
+				emit_rel8(o);
+			continue;
+		}
 		switch (in->k[i]) {
 		case K_IMM: emit(chk8(o, "immediate")); break;
 		case K_IMM16:
@@ -1456,6 +1692,9 @@ static void encode(const Ins *in, Opnd *ops, int nops)
 			break;
 		case K_REL: {
 			long d = o->v - end;
+			if (objmode && (o->rb != area_rb(cur_area) || o->mod))
+				error("relative jump target must be in the same segment (%s)",
+				      o->rb >= RB_EXT ? "external symbol" : "other segment");
 			if (final_pass && !o->undef && (d < -128 || d > 127))
 				error("relative jump target 0x%04lX out of range (offset %ld)", o->v, d);
 			emit(d & 0xFF);
@@ -1495,6 +1734,13 @@ static void instruction(const char *mn, char *opstr)
 		t = ops[0].v;
 		if (ops[0].fwd || ops[0].undef)
 			tgt = isjmp ? "LJMP" : "LCALL";
+		else if (objmode && (ops[0].rb || area_rb(cur_area))) {
+			/* placement unknown: only a same-segment SJMP is safe */
+			if (isjmp && ops[0].rb == area_rb(cur_area) && t - (here + 2) >= -128 && t - (here + 2) <= 127)
+				tgt = "SJMP";
+			else
+				tgt = isjmp ? "LJMP" : "LCALL";
+		}
 		else if (isjmp && t - (here + 2) >= -128 && t - (here + 2) <= 127)
 			tgt = "SJMP";
 		else if (((here + 2) & 0xF800) == (t & 0xF800))
@@ -1661,6 +1907,18 @@ static void data_bytes(char *ops, int words)
 		{
 			int u;
 			long v = eval(it, &u, NULL);
+			if (g_rb) {
+				Opnd o;
+				memset(&o, 0, sizeof o);
+				o.v = v;
+				o.rb = g_rb;
+				o.mod = g_mod;
+				if (words)
+					emit_rel16(&o);
+				else
+					emit_rel8(&o);
+				continue;
+			}
 			if (words) {
 				emit((v >> 8) & 0xFF);
 				emit(v & 0xFF);
@@ -1834,7 +2092,10 @@ static void define_name(const char *name, const char *dir, char *ops)
 		if (o.t != O_EXPR)
 			error("bad value for %s", dir);
 		v = o.v;
-		if (final_pass && !o.undef) {
+		if (o.mod)
+			error("LOW/HIGH of a relocatable value cannot be given a name");
+		g_def_rb = o.rb;
+		if (final_pass && !o.undef && !o.rb) {
 			if ((kind == S_DATA || kind == S_IDATA || kind == S_BIT) && (v < 0 || v > 255))
 				error("%s value 0x%lX out of range", dir, v);
 			if ((kind == S_XDATA || kind == S_CODE) && (v < 0 || v > 0xFFFF))
@@ -1986,12 +2247,129 @@ static const char *get_word(const char *p, char *w, size_t n)
 
 static int is_name_directive(const char *w)
 {
-	static const char *k[] = { "EQU", "SET", "DATA", "IDATA", "XDATA", "BIT", "CODE", "REG", "MACRO", NULL };
+	static const char *k[] = { "EQU", "SET", "DATA", "IDATA", "XDATA", "BIT", "CODE", "REG", "MACRO", "SEGMENT", NULL };
 	int i;
 	for (i = 0; k[i]; i++)
 		if (ieq(w, k[i]))
 			return 1;
 	return 0;
+}
+
+/* ------------------------------------------- relocatable declarations */
+
+static char module_name[128];
+static int using_mask;
+
+static int space_kind(int sp)
+{
+	return sp == SP_CODE ? S_CODE : sp == SP_BIT ? S_BIT : sp == SP_XDATA ? S_XDATA : sp == SP_IDATA ? S_IDATA
+	     : S_DATA;
+}
+
+static int space_word(const char *w)
+{
+	if (ieq(w, "CODE")) return SP_CODE;
+	if (ieq(w, "DATA")) return SP_DATA;
+	if (ieq(w, "IDATA")) return SP_IDATA;
+	if (ieq(w, "XDATA")) return SP_XDATA;
+	if (ieq(w, "BIT")) return SP_BIT;
+	return -1;
+}
+
+/* NAME SEGMENT type [relocation] */
+static void segment_decl(const char *name, const char *ops)
+{
+	char w[64];
+	const char *p;
+	int sp, a, al = AL_UNIT;
+	if (!objmode)
+		error("SEGMENT needs a linker: assemble with -c to make a relocatable object");
+	p = get_word(skipws(ops), w, sizeof w);
+	sp = space_word(w);
+	if (sp < 0)
+		error("SEGMENT type must be CODE, XDATA, DATA, IDATA or BIT");
+	p = get_word(skipws(p), w, sizeof w);
+	if (w[0]) {
+		if (ieq(w, "PAGE")) al = AL_PAGE;
+		else if (ieq(w, "INPAGE")) al = AL_INPAGE;
+		else if (ieq(w, "INBLOCK")) al = AL_INBLOCK;
+		else if (ieq(w, "BITADDRESSABLE")) al = AL_BITADDR;
+		else if (ieq(w, "UNIT") || ieq(w, "OVERLAYABLE")) al = AL_UNIT;
+		else
+			error("unknown segment relocation type '%s'", w);
+		if (*skipws(p))
+			error("unexpected '%s' after segment relocation type", skipws(p));
+	}
+	if (al == AL_BITADDR && sp != SP_DATA)
+		error("BITADDRESSABLE is only valid for DATA segments");
+	a = area_find(name, 0, 0, 0);
+	if (a >= 0 && (areas[a].abs || areas[a].space != sp || areas[a].align != al) && pass == 1)
+		error("segment '%s' is already declared differently", name);
+	if (a < 0) {
+		a = area_find(name, 1, 0, sp);
+		areas[a].align = al;
+	}
+	/* the segment name is a symbol for the segment's start */
+	g_def_rb = area_rb(a);
+	define(name, 0, space_kind(sp));
+}
+
+/* PUBLIC a, b / .globl a, b (how: 1 public, 2 globl) */
+static void declare_names(char *ops, int how, int kind)
+{
+	char *items[MAXARGS];
+	int n = split_ops(ops, items, MAXARGS), i;
+	if (!n)
+		error("missing symbol name");
+	for (i = 0; i < n; i++) {
+		char nm[128];
+		const char *r = get_word(items[i], nm, sizeof nm);
+		Glob *g;
+		if (!nm[0] || *skipws(r))
+			error("bad symbol name '%s'", items[i]);
+		g = glob_add(nm);
+		if (how == 1)
+			g->is_pub = 1;
+		else if (how == 2)
+			g->is_globl = 1;
+		else {
+			g->is_ext = 1;
+			g->kind = kind;
+		}
+	}
+}
+
+/* EXTRN CODE (a, b), DATA (c), NUMBER (d) */
+static void extrn(const char *ops)
+{
+	const char *p = skipws(ops);
+	while (*p) {
+		char w[64], list[MAXLINE];
+		const char *e;
+		int kind = S_NUM, sp;
+		p = get_word(p, w, sizeof w);
+		p = skipws(p);
+		if (*p != '(') { /* plain list without a type */
+			snprintf(list, sizeof list, "%s", ops);
+			declare_names(list, 3, S_NUM);
+			return;
+		}
+		sp = space_word(w);
+		if (sp >= 0)
+			kind = space_kind(sp);
+		else if (!ieq(w, "NUMBER"))
+			error("EXTRN type must be CODE, XDATA, DATA, IDATA, BIT or NUMBER");
+		e = strchr(p, ')');
+		if (!e)
+			error("missing ')' in EXTRN");
+		snprintf(list, sizeof list, "%.*s", (int)(e - p - 1), p + 1);
+		declare_names(list, 3, kind);
+		p = skipws(e + 1);
+		if (*p == ',')
+			p = skipws(p + 1);
+		else if (*p)
+			error("unexpected '%s' in EXTRN", p);
+	}
 }
 
 static void label(const char *name)
@@ -2002,6 +2380,7 @@ static void label(const char *name)
 	         : areas[cur_area].space == SP_IDATA ? S_IDATA : S_DATA;
 	if (!is_local_name(name))
 		local_scope++;
+	g_def_rb = area_rb(cur_area);
 	define(name, loc(), kind);
 }
 
@@ -2014,6 +2393,7 @@ static void statement(const char *raw)
 	strip_comment(s);
 	p = skipws(s);
 	line_pc = loc();
+	g_def_rb = 0;
 
 	if (!if_active()) {
 		/* only conditionals matter while skipping */
@@ -2043,8 +2423,11 @@ static void statement(const char *raw)
 	/* labels */
 	if (*q == ':' && q[1] != '=') {
 		q++;
-		if (*q == ':')
+		if (*q == ':') {
 			q++;
+			if (objmode) /* sdas name:: is a global label */
+				glob_add(w)->is_globl = 1;
+		}
 		label(w);
 		p = skipws(q);
 		line_pc = loc();
@@ -2058,10 +2441,15 @@ static void statement(const char *raw)
 	/* NAME EQU value, NAME MACRO params */
 	{
 		const char *r = get_word(q, w2, sizeof w2);
-		if (w[0] != '.' && w2[0] && is_name_directive(w2) && (!*r || isspace((unsigned char)*r)) && !is_mnemonic(w)) {
+		if (w[0] != '.' && w2[0] && is_name_directive(w2) && (!*r || isspace((unsigned char)*r)) && !is_mnemonic(w) &&
+		    !ieq(w, "EXTRN") && !ieq(w, "EXTERN")) {
 			ops = (char *)skipws(r);
 			if (ieq(w2, "MACRO")) {
 				start_macro_like(M_MACRO, w, ops, ops);
+				return;
+			}
+			if (ieq(w2, "SEGMENT")) {
+				segment_decl(w, ops);
 				return;
 			}
 			define_name(w, w2, ops);
@@ -2077,6 +2465,9 @@ static void statement(const char *raw)
 		{
 			int u;
 			long v = eval(q, &u, NULL);
+			if (g_mod)
+				error("LOW/HIGH of a relocatable value cannot be given a name");
+			g_def_rb = g_rb;
 			define(w, v, kind);
 			lst_equ = v;
 			lst_has_equ = 1;
@@ -2170,6 +2561,7 @@ static void statement(const char *raw)
 			char nm[16];
 			if (b < 0 || b > 3)
 				error("USING needs a register bank 0..3");
+			using_mask |= 1 << b;
 			for (i = 0; i < 8; i++) {
 				snprintf(nm, sizeof nm, "AR%d", i);
 				define(nm, b * 8 + i, S_SET);
@@ -2192,7 +2584,7 @@ static void statement(const char *raw)
 		} else if (dot && ieq(d, "AREA")) {
 			char nm[64];
 			const char *r = get_word(skipws(ops), nm, sizeof nm);
-			int abs = 0;
+			int abs = 0, sp = space_of_area(nm), pag = 0;
 			if (!nm[0])
 				error(".area needs a name");
 			{
@@ -2200,12 +2592,25 @@ static void statement(const char *raw)
 				while (*x) {
 					if (word_at(x, "ABS"))
 						abs = 1;
+					if (word_at(x, "PAG"))
+						pag = 1;
+					if (*x == '(' || *x == ',' || isspace((unsigned char)*x)) {
+						char sw[16];
+						get_word(skipws(x + 1), sw, sizeof sw);
+						if (space_word(sw) >= 0)
+							sp = space_word(sw);
+					}
 					x++;
 				}
 			}
-			cur_area = area_find(nm, 1, abs, space_of_area(nm));
+			cur_area = area_find(nm, 1, abs, sp);
 			if (abs)
 				areas[cur_area].abs = 1;
+			else if (objmode && !areas[cur_area].decl)
+				areas[cur_area].abs = 0; /* the default CSEG becomes relocatable */
+			areas[cur_area].decl = 1;
+			if (pag)
+				areas[cur_area].align = AL_PAGE;
 			line_pc = loc();
 		} else if (dot && ieq(d, "EQU")) {
 			char *pr[2];
@@ -2219,12 +2624,31 @@ static void statement(const char *raw)
 			long b = eval(ops, NULL, NULL);
 			if (b > 0 && loc() % b)
 				advance(b - loc() % b);
+		} else if (objmode && (ieq(d, "NAME") || (dot && ieq(d, "MODULE")))) {
+			char nm[128];
+			get_word(skipws(ops), nm, sizeof nm);
+			if (!nm[0])
+				error("%s needs a module name", d);
+			snprintf(module_name, sizeof module_name, "%s", nm);
+		} else if (objmode && (ieq(d, "PUBLIC") || ieq(d, "GLOBL") || ieq(d, "GLOBAL"))) {
+			declare_names(ops, ieq(d, "PUBLIC") ? 1 : 2, S_NUM);
+		} else if (objmode && (ieq(d, "EXTRN") || ieq(d, "EXTERN"))) {
+			extrn(ops);
+		} else if (objmode && ieq(d, "RSEG")) {
+			char nm[128];
+			int a;
+			get_word(skipws(ops), nm, sizeof nm);
+			a = nm[0] ? area_find(nm, 0, 0, 0) : -1;
+			if (a < 0 || areas[a].abs)
+				error("RSEG needs a segment declared with SEGMENT");
+			cur_area = a;
+			line_pc = loc();
 		} else if (ieq(d, "NAME") || ieq(d, "PUBLIC") || ieq(d, "GLOBL") || ieq(d, "MODULE") ||
 		           ieq(d, "OPTSDCC") || ieq(d, "TITLE") || ieq(d, "SBTTL") || ieq(d, "LIST") ||
 		           ieq(d, "NLIST") || ieq(d, "PAGE") || ieq(d, "GLOBAL")) {
 			/* accepted, no effect on an absolute image */
 		} else if (ieq(d, "EXTRN") || ieq(d, "EXTERN") || ieq(d, "RSEG") || ieq(d, "SEGMENT")) {
-			error("%s needs a linker; asm51 makes absolute images only", d);
+			error("%s needs a linker: assemble with -c to make a relocatable object", d);
 		} else if (ieq(d, "LOCAL")) {
 			error("LOCAL outside of a macro");
 		} else {
@@ -2395,6 +2819,110 @@ static void write_symbols(FILE *f)
 	free(v);
 }
 
+static const char *spname[] = { "CODE", "DATA", "IDATA", "BIT", "XDATA" };
+
+static void put_name(FILE *f, const char *nm)
+{
+	for (; *nm; nm++)
+		fputc(case_fold() ? toupper((unsigned char)*nm) : *nm, f);
+}
+
+static void put_target(FILE *f, int rb)
+{
+	if (rb == 0)
+		fprintf(f, "A");
+	else if (rb >= RB_EXT)
+		fprintf(f, "E%d", rb - RB_EXT);
+	else
+		fprintf(f, "S%d", rb - 1);
+}
+
+/* object mode: check the PUBLIC/EXTRN declarations after the final pass */
+static void check_globs(void)
+{
+	int i;
+	for (i = 0; i < nglobs; i++) {
+		Glob *g = &globs[i];
+		Sym *s = find(symtab, g->name, case_fold());
+		int def = s && s->pass_def > 0;
+		cur_file = g->file;
+		cur_line = g->line;
+		cur_ctx[0] = 0;
+		if (g->is_ext && def)
+			error("'%s' is declared EXTRN and also defined here (at %s:%d)", g->name, s->file, s->line);
+		else if (g->is_pub && !def)
+			error("PUBLIC symbol '%s' is not defined", g->name);
+		else if (def && s->rb >= RB_EXT)
+			error("cannot export '%s': it is an alias of an external symbol", g->name);
+	}
+}
+
+static void write_object(FILE *f, const char *src)
+{
+	int i;
+	long o;
+	const char *base = strrchr(src, '/');
+	fprintf(f, "ASM51-OBJ 1\n");
+	if (!module_name[0]) {
+		const char *dot;
+		base = base ? base + 1 : src;
+		dot = strrchr(base, '.');
+		snprintf(module_name, sizeof module_name, "%.*s", dot ? (int)(dot - base) : (int)strlen(base), base);
+	}
+	fprintf(f, "MODULE ");
+	put_name(f, module_name);
+	fprintf(f, "\nUSING %X\n", using_mask);
+	for (i = 0; i < nareas; i++) {
+		Area *a = &areas[i];
+		fprintf(f, "SEG %d ", i);
+		put_name(f, a->name);
+		fprintf(f, " %s %s %lX %s\n", spname[a->space], a->abs ? "ABS" : "REL", a->abs ? 0 : a->hi, alname[a->align]);
+	}
+	for (i = 0; i < nresv; i++)
+		fprintf(f, "RES %d %lX %lX\n", resv[i].area, resv[i].lo, resv[i].n);
+	for (i = 0; i < nareas; i++) {
+		Area *a = &areas[i];
+		if (!a->bused)
+			continue;
+		for (o = 0; o <= 0xFFFF;) {
+			int n = 0, k;
+			if (!a->bused[o]) {
+				o++;
+				continue;
+			}
+			while (n < 32 && o + n <= 0xFFFF && a->bused[o + n])
+				n++;
+			fprintf(f, "DATA %d %lX ", i, o);
+			for (k = 0; k < n; k++)
+				fprintf(f, "%02X", a->buf[o + k]);
+			fputc('\n', f);
+			o += n;
+		}
+	}
+	for (i = 0; i < nglobs; i++) {
+		Glob *g = &globs[i];
+		Sym *s = find(symtab, g->name, case_fold());
+		if (s && s->pass_def > 0) {
+			if (!g->is_pub && !g->is_globl)
+				continue;
+			fprintf(f, "PUB ");
+			put_name(f, g->name);
+			fprintf(f, " %d %lX %s\n", s->rb ? s->rb - 1 : -1, s->val & 0xFFFF, kindname[s->kind]);
+		} else if (g->is_ext || g->is_globl) {
+			fprintf(f, "EXT %d ", i);
+			put_name(f, g->name);
+			fprintf(f, " %s\n", kindname[g->kind]);
+		}
+	}
+	for (i = 0; i < nrelocs; i++) {
+		Reloc *r = &relocs[i];
+		fprintf(f, "REL %d %lX %s ", r->area, r->off, rname[r->type]);
+		put_target(f, r->rb);
+		fprintf(f, " %s%lX\n", r->addend < 0 ? "-" : "", r->addend < 0 ? -r->addend : r->addend);
+	}
+	fprintf(f, "END\n");
+}
+
 static char *with_ext(const char *src, const char *ext)
 {
 	const char *dot = strrchr(src, '.'), *sl = strrchr(src, '/');
@@ -2456,7 +2984,8 @@ static void usage(FILE *f)
 	fprintf(f,
 	        "asm51 " ASM51_VERSION " - 8051 assembler (Intel ASM51/Keil A51 and sdas8051-style dialects)\n"
 	        "usage: asm51 [options] source\n"
-	        "  -o FILE     Intel HEX output (default: source with .hex)\n"
+	        "  -c          make a relocatable object for ld51 (default output: source with .o51)\n"
+	        "  -o FILE     Intel HEX output (default: source with .hex), or the object with -c\n"
 	        "  -b FILE     also write a raw binary image\n"
 	        "  -l FILE     write a listing\n"
 	        "  -s FILE     write the symbol table\n"
@@ -2496,6 +3025,10 @@ int main(int argc, char **argv)
 		}
 		if (!strcmp(a, "-n")) {
 			nohex = 1;
+			continue;
+		}
+		if (!strcmp(a, "-c")) {
+			objmode = 1;
 			continue;
 		}
 		if (strchr("oblsIDxfB", a[1]) && a[2] == 0) {
@@ -2548,7 +3081,8 @@ int main(int argc, char **argv)
 	for (p = 1; p <= 8; p++) {
 		pass = p;
 		run_pass();
-		layout_areas();
+		if (!objmode)
+			layout_areas();
 		if (!changed && p >= 2)
 			break;
 	}
@@ -2563,6 +3097,8 @@ int main(int argc, char **argv)
 		fprintf(lst, "asm51 %s listing of %s\n\n LOC  OBJ           LINE  SOURCE\n", ASM51_VERSION, main_file);
 	}
 	run_pass();
+	if (objmode)
+		check_globs();
 	if (lst) {
 		fprintf(lst, "\n");
 		write_symbols(lst);
@@ -2573,7 +3109,22 @@ int main(int argc, char **argv)
 		fprintf(stderr, "asm51: %d error(s), %d warning(s); no output written\n", nerrors, nwarnings);
 		return 1;
 	}
-	if (!nohex) {
+	if (objmode) {
+		FILE *f;
+		if (binf) {
+			fprintf(stderr, "asm51: -b needs an absolute image; link the object with ld51\n");
+			return 2;
+		}
+		if (!hexf)
+			hexf = allocated_hex = with_ext(main_file, ".o51");
+		f = fopen(hexf, "w");
+		if (!f) {
+			fprintf(stderr, "asm51: cannot write %s\n", hexf);
+			return 1;
+		}
+		write_object(f, main_file);
+		fclose(f);
+	} else if (!nohex) {
 		FILE *f;
 		if (!hexf)
 			hexf = allocated_hex = with_ext(main_file, ".hex");

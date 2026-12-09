@@ -1,0 +1,1 @@
+crt0.s main.s io.s -- --code-loc 0x30 --data-loc 0x30
