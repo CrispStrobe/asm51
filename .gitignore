@@ -4,3 +4,13 @@
 /asm51.wasm
 *.o
 __pycache__/
+/ld51
+/ld51.exe
+/ld51.js
+/ld51.wasm
+/ar51
+/ar51.exe
+/ar51.js
+/ar51.wasm
+*.o51
+*.lib51

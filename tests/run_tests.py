@@ -13,8 +13,15 @@
 5. includes: every include/*.inc assembles in both dialects, each DATA/BIT
    name resolves to the address it declares, and a few datasheet addresses
    are spot-checked.
+6. object round trip: every fixture of 2. assembled with -c and linked by
+   ld51 gives the same image as the absolute assembly.
+7. linking: each tests/fixtures/link/*/ program (link.args lists the modules
+   and ld51 options) linked from objects, and from objects plus an ar51
+   library, equals the absolute assembly of its single-file ref source.
+8. link diagnostics: undefined / duplicate symbols, 2K page and range
+   overflows, and relocatable expressions the object format cannot express.
 
-usage: run_tests.py [--asm PATH] [--json FILE]
+usage: run_tests.py [--asm PATH] [--ld PATH] [--ar PATH] [--json FILE]
 """
 import argparse
 import json
@@ -255,9 +262,136 @@ def include_tests(asm, tmp):
     return results
 
 
+# ----------------------------------------------------------------- linking
+def run(cmd, cwd=None):
+    r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, cwd=cwd)
+    return r.returncode, r.stdout + r.stderr
+
+
+def objects_roundtrip(asm, ld, tmp):
+    results = []
+    base = ROOT / "tests/fixtures"
+    obj, out = Path(tmp) / "rt.o51", Path(tmp) / "rt.hex"
+    for ref in sorted(list(base.glob("asm51/**/*.hex")) + list(base.glob("sdas/*.ihx"))):
+        src = next((s for s in ref.parent.iterdir()
+                    if s.stem == ref.stem and s.suffix.lower() in (".a51", ".asm", ".s")), None)
+        if src is None:
+            continue
+        for f in (obj, out):
+            if f.exists():
+                f.unlink()
+        rc, msg = run([asm, "-c", "-I", ROOT / "include", "-o", obj, src])
+        if rc == 0:
+            rc, msg = run([ld, "-o", out, obj])
+        ok = rc == 0 and out.exists() and read_hex(out) == read_hex(ref)
+        results.append((str(src.relative_to(ROOT)), ok, msg.strip() or "image differs"))
+    return results
+
+
+def link_tests(asm, ld, ar, tmp):
+    results = []
+    for args in sorted((ROOT / "tests/fixtures/link").glob("*/link.args")):
+        d = args.parent
+        srcs, opts = args.read_text().split(" -- ", 1)
+        srcs, opts = srcs.split(), opts.split()
+        ref = next(d.glob("ref.*"))
+        rc, msg = run([asm, "-o", Path(tmp) / "ref.hex", ref])
+        if rc:
+            results.append((f"{d.name}: reference", False, msg))
+            continue
+        want = read_hex(Path(tmp) / "ref.hex")
+        objs = []
+        for s in srcs:
+            o = Path(tmp) / (Path(s).stem + ".o51")
+            rc, msg = run([asm, "-c", "-o", o, d / s])
+            if rc:
+                break
+            objs.append(o)
+        if rc:
+            results.append((f"{d.name}: assemble", False, msg))
+            continue
+        out, mp = Path(tmp) / "link.hex", Path(tmp) / "link.map"
+        rc, msg = run([ld, *opts, "-o", out, "-m", mp, *objs])
+        results.append((f"{d.name}: objects", rc == 0 and read_hex(out) == want, msg or "image differs"))
+        # the same with every module but the first in a library, plus a
+        # member that nothing references
+        lib = Path(tmp) / "test.lib51"
+        if lib.exists():
+            lib.unlink()
+        extra = []
+        for e in sorted(d.glob("extra.*")):
+            o = Path(tmp) / "extra.o51"
+            run([asm, "-c", "-o", o, e])
+            extra.append(o)
+        rc, msg = run([ar, "r", lib, *objs[1:], *extra])
+        rc2, listing = run([ar, "t", lib])
+        names = listing.split()
+        ok = rc == 0 and rc2 == 0 and names == [o.name for o in objs[1:] + extra]
+        rc, msg2 = run([ld, *opts, "-o", out, "-m", mp, objs[0], lib])
+        ok = ok and rc == 0 and read_hex(out) == want
+        if ok and extra:
+            ok = "EXTRA" not in mp.read_text()
+        results.append((f"{d.name}: library", ok, (msg + msg2 + listing) or "image differs"))
+    return results
+
+
+# (name, {file: source}, ld51 options, message expected from asm51 or ld51)
+LINK_NEGATIVE = [
+    ("undefined", {"a.a51": " EXTRN CODE (NOWHERE)\nS SEGMENT CODE\n RSEG S\n LCALL NOWHERE\n END\n"},
+     [], "undefined symbol 'NOWHERE'"),
+    ("duplicate", {"a.a51": " PUBLIC X\nS SEGMENT CODE\n RSEG S\nX: RET\n END\n",
+                   "b.a51": " PUBLIC X\nT SEGMENT CODE\n RSEG T\nX: NOP\n END\n"},
+     [], "duplicate public symbol 'X'"),
+    ("acall-page", {"a.a51": " EXTRN CODE (FAR)\nS SEGMENT CODE\n RSEG S\n ACALL FAR\n END\n",
+                    "b.a51": " PUBLIC FAR\nT SEGMENT CODE\n RSEG T\nFAR: RET\n END\n"},
+     ["--seg", "T=800H"], "not in the same 2K page"),
+    ("ajmp-own-page", {"a.a51": "S SEGMENT CODE\n RSEG S\nL: NOP\n AJMP L\n END\n"},
+     ["--code-loc", "7FEH"], "not in the same 2K page"),
+    ("data-range", {"a.a51": " EXTRN XDATA (XV)\nS SEGMENT CODE\n RSEG S\n MOV A,#XV\n END\n",
+                    "b.a51": " PUBLIC XV\nX SEGMENT XDATA\n RSEG X\n DS 300\nXV: DS 1\n END\n"},
+     [], "does not fit in 8 bits"),
+    ("data-overflow", {"a.a51": "D SEGMENT DATA\n RSEG D\n DS 130\n END\n"},
+     [], "does not fit in DATA"),
+    ("overlap", {"a.a51": " CSEG AT 0\n NOP\n END\n", "b.a51": " CSEG AT 0\n RET\n END\n"},
+     [], "written by both"),
+    ("rel-extern", {"a.a51": " EXTRN CODE (X)\nS SEGMENT CODE\n RSEG S\n SJMP X\n END\n"},
+     None, "relative jump target must be in the same segment"),
+    ("complex", {"a.a51": "S SEGMENT CODE\n RSEG S\nL: MOV A,#L*2\n END\n"},
+     None, "too complex"),
+    ("extrn-defined", {"a.a51": " EXTRN CODE (X)\nS SEGMENT CODE\n RSEG S\nX: RET\n END\n"},
+     None, "declared EXTRN and also defined"),
+    ("public-undefined", {"a.a51": " PUBLIC Y\n END\n"}, None, "PUBLIC symbol 'Y' is not defined"),
+    ("no-c", {"a.a51": " EXTRN CODE (X)\n END\n"}, "abs", "assemble with -c"),
+]
+
+
+def link_negative_tests(asm, ld, tmp):
+    results = []
+    for name, files, opts, want in LINK_NEGATIVE:
+        d = Path(tmp) / f"neg-{name}"
+        d.mkdir()
+        objs, msg, rc = [], "", 0
+        for fn, text in files.items():
+            (d / fn).write_text(text)
+            o = d / (Path(fn).stem + ".o51")
+            rc, m = run([asm, *([] if opts == "abs" else ["-c"]), "-o", o, d / fn])
+            msg += m
+            if rc:
+                break
+            objs.append(o)
+        if rc == 0 and isinstance(opts, list):
+            rc, m = run([ld, *opts, "-o", d / "out.hex", *objs])
+            msg += m
+        ok = rc != 0 and want in msg and not (d / "out.hex").exists()
+        results.append((name, ok, msg.strip()))
+    return results
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--asm", default=str(ROOT / "asm51"))
+    ap.add_argument("--ld", default=str(ROOT / "ld51"))
+    ap.add_argument("--ar", default=str(ROOT / "ar51"))
     ap.add_argument("--json", type=Path)
     ap.add_argument("-v", action="store_true")
     a = ap.parse_args()
@@ -290,7 +424,10 @@ def main():
                 elif a.v:
                     print(f"  ok   {src.relative_to(ROOT)}")
         for title, rs in (("macro cases", macro_tests(a.asm, tmp)), ("diagnostics", negative_tests(a.asm, tmp)),
-                          ("includes", include_tests(a.asm, tmp))):
+                          ("includes", include_tests(a.asm, tmp)),
+                          ("object round trip", objects_roundtrip(a.asm, a.ld, tmp)),
+                          ("link", link_tests(a.asm, a.ld, a.ar, tmp)),
+                          ("link diagnostics", link_negative_tests(a.asm, a.ld, tmp))):
             good = sum(1 for r in rs if r[1])
             print(f"{title}: {good}/{len(rs)}")
             report[title.replace(' ', '_')] = {"passed": good, "total": len(rs)}

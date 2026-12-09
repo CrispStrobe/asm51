@@ -25,3 +25,12 @@ jobs:
         run: |
           node asm51.js -o macros.hex tests/fixtures/asm51/macros.a51
           diff <(tr -d '\r' < macros.hex) <(tr -d '\r' < tests/fixtures/asm51/macros.hex)
+      - name: link smoke test under node
+        run: |
+          d=tests/fixtures/link/a51-modules
+          for m in main util tables; do node asm51.js -c -o $m.o51 $d/$m.a51; done
+          node ar51.js r util.lib51 util.o51 tables.o51
+          node ar51.js tv util.lib51
+          node ld51.js --code-loc 100H -o linked.hex -m linked.map main.o51 util.lib51
+          node asm51.js -o ref.hex $d/ref.a51
+          diff <(tr -d '\r' < linked.hex) <(tr -d '\r' < ref.hex)
